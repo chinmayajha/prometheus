@@ -14,9 +14,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -753,6 +756,80 @@ after_eof 1 2
 			}()
 
 			testBlocks(t, db, test.Expected.MinTime, test.Expected.MaxTime, test.Expected.BlockDuration, test.Expected.Samples, test.Expected.NumBlocks)
+		})
+	}
+}
+
+func TestBackfillLargeInput(t *testing.T) {
+	t.Parallel()
+	const numSamples = 1000
+
+	var (
+		input    bytes.Buffer
+		expected []backfillSample
+	)
+	addSample := func(seconds int, name, label, inputValue, expectedValue string) {
+		fmt.Fprintf(&input, "%s{%s=\"%s\"} %d %d\n", name, label, inputValue, len(expected), seconds)
+		expected = append(expected, backfillSample{
+			Timestamp: int64(seconds) * 1000,
+			Value:     float64(len(expected)),
+			Labels:    labels.FromStrings("__name__", name, label, expectedValue),
+		})
+	}
+	// The type decides if a label value is normalized, so it has to be known for all samples of a family.
+	for _, family := range []struct{ metricType, label, value string }{
+		{"histogram", "le", "1.0"},
+		{"summary", "quantile", "1.0"},
+		{"gauge", "le", "1"},
+	} {
+		name := "test_" + family.metricType
+		fmt.Fprintf(&input, "# TYPE %s %s\n", name, family.metricType)
+		for i := range numSamples {
+			addSample(i*60, name, family.label, "1", family.value)
+		}
+	}
+	// Each of these samples is a chunk of its own, at the start or the end of a block.
+	longValue := strings.Repeat("a", inputChunkSize)
+	for _, seconds := range []int{0, 7199, 7200, 14399, 14400} {
+		addSample(seconds, "test_block_limits", "long", longValue, longValue)
+	}
+	input.WriteString("# EOF\n")
+	require.Greater(t, input.Len(), 10*inputChunkSize)
+
+	outputDir := t.TempDir()
+	require.NoError(t, backfill(5000, input.Bytes(), outputDir, false, true, time.Duration(tsdb.DefaultBlockDuration)*time.Millisecond, nil))
+
+	options := tsdb.DefaultOptions()
+	options.RetentionDuration = 0
+	db, err := tsdb.Open(outputDir, nil, nil, options, nil)
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, db.Close())
+	}()
+	testBlocks(t, db, 0, (numSamples-1)*60*1000, tsdb.DefaultBlockDuration, expected, 9)
+}
+
+func BenchmarkBackfill(b *testing.B) {
+	const (
+		numSeries = 100
+		numBlocks = 84
+	)
+	for _, samplesPerBlock := range []int{1, 24} {
+		b.Run(fmt.Sprintf("samplesPerBlock=%d", samplesPerBlock), func(b *testing.B) {
+			var input bytes.Buffer
+			input.WriteString("# TYPE http_requests counter\n")
+			for i := range numSeries {
+				for j := range numBlocks * samplesPerBlock {
+					fmt.Fprintf(&input, "http_requests_total{instance=\"host-%d\",job=\"api\",code=\"200\"} %d %d\n", i, j, j*7200/samplesPerBlock)
+				}
+			}
+			input.WriteString("# EOF\n")
+
+			b.SetBytes(int64(input.Len()))
+			b.ReportAllocs()
+			for b.Loop() {
+				require.NoError(b, backfill(5000, input.Bytes(), b.TempDir(), false, true, time.Duration(tsdb.DefaultBlockDuration)*time.Millisecond, nil))
+			}
 		})
 	}
 }

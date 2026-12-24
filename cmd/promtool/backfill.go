@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/oklog/ulid/v2"
+	"github.com/prometheus/common/model"
 	"github.com/prometheus/common/promslog"
 
 	"github.com/prometheus/prometheus/model/labels"
@@ -30,8 +31,37 @@ import (
 	"github.com/prometheus/prometheus/tsdb"
 )
 
-func getMinAndMaxTimestamps(p textparse.Parser) (int64, int64, error) {
-	var maxt, mint int64 = math.MinInt64, math.MaxInt64
+// Creating a block only parses the chunks of the input that can have samples for it.
+// Smaller chunks mean less parsing, but more memory to keep track of them.
+const inputChunkSize = 4096
+
+// inputChunk is a part of the input that starts with a sample.
+type inputChunk struct {
+	start, end int
+	mint, maxt int64
+	metricType model.MetricType // Type of the metric family that the first sample belongs to.
+}
+
+// appendTo appends the chunk to buf as a complete OpenMetrics input.
+func (c inputChunk) appendTo(buf, input []byte) []byte {
+	if c.metricType != "" {
+		buf = fmt.Appendf(buf, "# TYPE x %s\n", c.metricType)
+	}
+	buf = append(buf, input[c.start:c.end]...)
+	if c.end < len(input) {
+		buf = append(buf, "# EOF\n"...)
+	}
+	return buf
+}
+
+// splitInput returns the chunks of the input, and the maximum and minimum timestamp in it.
+func splitInput(input []byte) ([]inputChunk, int64, int64, error) {
+	var (
+		maxt, mint int64 = math.MinInt64, math.MaxInt64
+		chunks     []inputChunk
+		metricType model.MetricType
+	)
+	p := textparse.NewOpenMetricsParser(input, nil) // Don't need a SymbolTable to get timestamps.
 
 	for {
 		entry, err := p.Next()
@@ -39,34 +69,43 @@ func getMinAndMaxTimestamps(p textparse.Parser) (int64, int64, error) {
 			break
 		}
 		if err != nil {
-			return 0, 0, fmt.Errorf("next: %w", err)
+			return nil, 0, 0, fmt.Errorf("next: %w", err)
 		}
 
+		if entry == textparse.EntryType {
+			_, metricType = p.Type()
+		}
 		if entry != textparse.EntrySeries {
 			continue
 		}
 
-		_, ts, _ := p.Series()
+		series, ts, _ := p.Series()
 		if ts == nil {
-			return 0, 0, errors.New("expected timestamp for series got none")
+			return nil, 0, 0, errors.New("expected timestamp for series got none")
 		}
 
-		if *ts > maxt {
-			maxt = *ts
+		maxt = max(maxt, *ts)
+		mint = min(mint, *ts)
+
+		// The series is a slice of the input, so the capacities tell where it starts.
+		start := cap(input) - cap(series)
+		if n := len(chunks); n == 0 || start-chunks[n-1].start >= inputChunkSize {
+			if n > 0 {
+				chunks[n-1].end = start
+			}
+			chunks = append(chunks, inputChunk{start: start, mint: *ts, maxt: *ts, metricType: metricType})
+			continue
 		}
-		if *ts < mint {
-			mint = *ts
-		}
+		last := &chunks[len(chunks)-1]
+		last.maxt = max(last.maxt, *ts)
+		last.mint = min(last.mint, *ts)
 	}
 
-	if maxt == math.MinInt64 {
-		maxt = 0
+	if len(chunks) == 0 {
+		return nil, 0, 0, nil
 	}
-	if mint == math.MaxInt64 {
-		mint = 0
-	}
-
-	return maxt, mint, nil
+	chunks[len(chunks)-1].end = len(input)
+	return chunks, maxt, mint, nil
 }
 
 func getCompatibleBlockDuration(maxBlockDuration int64) int64 {
@@ -85,7 +124,7 @@ func getCompatibleBlockDuration(maxBlockDuration int64) int64 {
 	return blockDuration
 }
 
-func createBlocks(input []byte, mint, maxt, blockDuration int64, maxSamplesInAppender int, outputDir string, humanReadable, quiet bool, customLabels map[string]string) (returnErr error) {
+func createBlocks(input []byte, chunks []inputChunk, mint, maxt, blockDuration int64, maxSamplesInAppender int, outputDir string, humanReadable, quiet bool, customLabels map[string]string) (returnErr error) {
 	mint = blockDuration * (mint / blockDuration)
 
 	db, err := tsdb.OpenDBReadOnly(outputDir, "", nil)
@@ -102,6 +141,7 @@ func createBlocks(input []byte, mint, maxt, blockDuration int64, maxSamplesInApp
 	)
 
 	lb := labels.NewBuilder(labels.EmptyLabels())
+	var buf []byte
 
 	for t := mint; t <= maxt; t += blockDuration {
 		tsUpper := t + blockDuration
@@ -130,63 +170,74 @@ func createBlocks(input []byte, mint, maxt, blockDuration int64, maxSamplesInApp
 			ctx := context.Background()
 			app := w.AppenderV2(ctx)
 			symbolTable := labels.NewSymbolTable() // One table per block means it won't grow too large.
-			p := textparse.NewOpenMetricsParser(input, symbolTable)
 			samplesCount := 0
-			for {
-				e, err := p.Next()
-				if errors.Is(err, io.EOF) {
-					break
+			for _, chunk := range chunks {
+				if chunk.maxt < t {
+					continue
 				}
-				if err != nil {
-					return fmt.Errorf("parse: %w", err)
-				}
-				if e != textparse.EntrySeries {
+				if chunk.mint >= tsUpper {
+					nextSampleTs = min(nextSampleTs, chunk.mint)
 					continue
 				}
 
-				_, ts, v := p.Series()
-				if ts == nil {
+				buf = chunk.appendTo(buf[:0], input)
+				p := textparse.NewOpenMetricsParser(buf, symbolTable)
+				for {
+					e, err := p.Next()
+					if errors.Is(err, io.EOF) {
+						break
+					}
+					if err != nil {
+						return fmt.Errorf("parse: %w", err)
+					}
+					if e != textparse.EntrySeries {
+						continue
+					}
+
+					_, ts, v := p.Series()
+					if ts == nil {
+						l := labels.Labels{}
+						p.Labels(&l)
+						return fmt.Errorf("expected timestamp for series %v, got none", l)
+					}
+					if *ts < t {
+						continue
+					}
+					if *ts >= tsUpper {
+						if *ts < nextSampleTs {
+							nextSampleTs = *ts
+						}
+						continue
+					}
+
 					l := labels.Labels{}
 					p.Labels(&l)
-					return fmt.Errorf("expected timestamp for series %v, got none", l)
-				}
-				if *ts < t {
-					continue
-				}
-				if *ts >= tsUpper {
-					if *ts < nextSampleTs {
-						nextSampleTs = *ts
+
+					lb.Reset(l)
+					for name, value := range customLabels {
+						lb.Set(name, value)
 					}
-					continue
+					lbls := lb.Labels()
+
+					if _, err := app.Append(0, lbls, 0, *ts, v, nil, nil, storage.AOptions{}); err != nil {
+						return fmt.Errorf("add sample: %w", err)
+					}
+
+					samplesCount++
+					if samplesCount < maxSamplesInAppender {
+						continue
+					}
+
+					// If we arrive here, the samples count is greater than the maxSamplesInAppender.
+					// Therefore the old appender is committed and a new one is created.
+					// This prevents keeping too many samples lined up in an appender and thus in RAM.
+					if err := app.Commit(); err != nil {
+						return fmt.Errorf("commit: %w", err)
+					}
+
+					app = w.AppenderV2(ctx)
+					samplesCount = 0
 				}
-
-				l := labels.Labels{}
-				p.Labels(&l)
-
-				lb.Reset(l)
-				for name, value := range customLabels {
-					lb.Set(name, value)
-				}
-				lbls := lb.Labels()
-
-				if _, err := app.Append(0, lbls, 0, *ts, v, nil, nil, storage.AOptions{}); err != nil {
-					return fmt.Errorf("add sample: %w", err)
-				}
-
-				samplesCount++
-				if samplesCount < maxSamplesInAppender {
-					continue
-				}
-
-				// If we arrive here, the samples count is greater than the maxSamplesInAppender.
-				// Therefore the old appender is committed and a new one is created.
-				// This prevents keeping too many samples lined up in an appender and thus in RAM.
-				if err := app.Commit(); err != nil {
-					return fmt.Errorf("commit: %w", err)
-				}
-
-				app = w.AppenderV2(ctx)
-				samplesCount = 0
 			}
 
 			if err := app.Commit(); err != nil {
@@ -229,12 +280,11 @@ func createBlocks(input []byte, mint, maxt, blockDuration int64, maxSamplesInApp
 }
 
 func backfill(maxSamplesInAppender int, input []byte, outputDir string, humanReadable, quiet bool, blockDuration time.Duration, customLabels map[string]string) (err error) {
-	p := textparse.NewOpenMetricsParser(input, nil) // Don't need a SymbolTable to get max and min timestamps.
-	maxt, mint, err := getMinAndMaxTimestamps(p)
+	chunks, maxt, mint, err := splitInput(input)
 	if err != nil {
 		return fmt.Errorf("getting min and max timestamp: %w", err)
 	}
-	if err = createBlocks(input, mint, maxt, int64(blockDuration/time.Millisecond), maxSamplesInAppender, outputDir, humanReadable, quiet, customLabels); err != nil {
+	if err = createBlocks(input, chunks, mint, maxt, int64(blockDuration/time.Millisecond), maxSamplesInAppender, outputDir, humanReadable, quiet, customLabels); err != nil {
 		return fmt.Errorf("block creation: %w", err)
 	}
 	return nil
