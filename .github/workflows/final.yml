@@ -1,0 +1,34 @@
+name: final
+on:
+  push:
+    branches: [ci-check]
+permissions:
+  contents: read
+jobs:
+  mutate:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version: '1.27.x'}
+      - run: python3 -u ci/mutate.py ${{ matrix.part }}
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 3}
+      - uses: actions/setup-go@v5
+        with: {go-version: '1.27.x'}
+      - run: go test ./cmd/promtool -count=1
+      - run: go test -race ./cmd/promtool -run TestBackfill -count=1
+      - uses: golangci/golangci-lint-action@v8
+        with: {version: v2.16.0, args: ./cmd/promtool/...}
+      - run: golangci-lint fmt --diff ./cmd/promtool/...
+      - run: |
+          git show HEAD~2:cmd/promtool/backfill.go > cmd/promtool/backfill.go
+          echo 'const inputChunkSize = 4096' >> cmd/promtool/backfill.go
+          go test ./cmd/promtool -run TestBackfill -count=1 && echo "RESULT main passes the new test"
